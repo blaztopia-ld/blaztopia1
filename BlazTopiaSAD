@@ -29,6 +29,12 @@ if env.AutoRollBuyStop then env.AutoRollBuyStop() end
 if env.AutoHackStop then env.AutoHackStop() end -- matikan auto_hack.lua versi terpisah
 if env.PetEspStop then env.PetEspStop() end -- matikan pet_esp.lua versi terpisah
 if env.PlayerEspStop then env.PlayerEspStop() end -- matikan player_esp.lua versi terpisah
+if env.AntiHitStop then env.AntiHitStop() end
+if env.AntiPukulStop then env.AntiPukulStop() end
+if env.antiAfkConnection then env.antiAfkConnection:Disconnect() end
+if env.antiAfkGui then env.antiAfkGui:Destroy() end
+if env.AutoRespawnStop then env.AutoRespawnStop() end
+if env.ResetKeBaseStop then env.ResetKeBaseStop() end
 
 local rollToken, buyToken, collectToken
 local stands = {} -- [instance stand] = angka dari kutipan manual
@@ -173,9 +179,10 @@ local minimizeButton = text("TextButton", header, Width - 66, 4, 28, 26, Dark, "
 local closeButton = text("TextButton", header, Width - 34, 4, 28, 26, Dark, "X")
 
 local content = create("Frame", window, 0, HeaderHeight, Width, FullHeight - HeaderHeight)
-local mainTab = text("TextButton", content, 8, 6, 74, 28, Accent, "Utama")
-local itemTab = text("TextButton", content, 88, 6, 74, 28, Card, "Barang")
-local espTab = text("TextButton", content, 168, 6, 74, 28, Card, "ESP")
+local mainTab = text("TextButton", content, 8, 6, 55, 28, Accent, "Utama")
+local itemTab = text("TextButton", content, 68, 6, 55, 28, Card, "Barang")
+local espTab = text("TextButton", content, 128, 6, 55, 28, Card, "ESP")
+local extraTab = text("TextButton", content, 188, 6, 54, 28, Card, "Lain")
 local mainPage = create("Frame", content, 8, 40, 234, 192)
 local list = create("ScrollingFrame", content, 8, 40, 234, 192, Card)
 list.CanvasSize = UDim2.fromOffset(0, 0)
@@ -183,19 +190,22 @@ list.ScrollBarThickness = 5
 list.Visible = false
 local espPage = create("Frame", content, 8, 40, 234, 192)
 espPage.Visible = false
+local extraPage = create("Frame", content, 8, 40, 234, 192)
+extraPage.Visible = false
 local status = text("TextLabel", content, 8, 234, 234, 20, nil, "Siap")
 status.TextSize = 12
 setStatus = function(value) status.Text = value end
 
 local function showPage(page, tab)
-    for _, each in ipairs({ mainPage, list, espPage }) do each.Visible = each == page end
-    for _, each in ipairs({ mainTab, itemTab, espTab }) do
+    for _, each in ipairs({ mainPage, list, espPage, extraPage }) do each.Visible = each == page end
+    for _, each in ipairs({ mainTab, itemTab, espTab, extraTab }) do
         each.BackgroundColor3 = each == tab and Accent or Card
     end
 end
 mainTab.Activated:Connect(function() showPage(mainPage, mainTab) end)
 itemTab.Activated:Connect(function() showPage(list, itemTab) end)
 espTab.Activated:Connect(function() showPage(espPage, espTab) end)
+extraTab.Activated:Connect(function() showPage(extraPage, extraTab) end)
 
 minimizeButton.Activated:Connect(function()
     content.Visible = not content.Visible
@@ -228,13 +238,17 @@ table.insert(connections, UserInputService.InputEnded:Connect(function(input)
     end
 end))
 
-local function makeSwitch(row, label, onChange)
-    local button = text("TextButton", mainPage, 0, row * 32, 234, 28, Card, label .. "   OFF")
-    local on = false
-    button.Activated:Connect(function()
-        on = not on
+local function makeSwitch(row, label, onChange, page, initial)
+    local button = text("TextButton", page or mainPage, 0, row * 28, 234, 26, Card, "")
+    local on = initial == true
+    local function show()
         button.Text = label .. (on and "   ON" or "   OFF")
         button.BackgroundColor3 = on and Green or Card
+    end
+    show()
+    button.Activated:Connect(function()
+        on = not on
+        show()
         onChange(on)
     end)
 end
@@ -291,7 +305,7 @@ end)
 
 local function collectAll(token)
     -- pindah atau kutip di tengah hack bisa membatalkan hack
-    if LocalPlayer:GetAttribute("Hacking") then return end
+    if LocalPlayer:GetAttribute("Hacking") or LocalPlayer:GetAttribute("StealName") then return end
     local character = LocalPlayer.Character
     local root = character and character:FindFirstChild("HumanoidRootPart")
     local origin = teleport and root and root.CFrame
@@ -716,7 +730,392 @@ stopPlayerEsp = function()
 end
 end
 
+-- Anti Air: lantai tak terlihat setinggi permukaan air yang mengikuti karakter
+local stopAntiWater
+do
+local platform
+
+local function character()
+    local model = LocalPlayer.Character
+    if not model then return end
+    return model, model:FindFirstChildOfClass("Humanoid"), model:FindFirstChild("HumanoidRootPart")
+end
+
+-- permukaan air diambil dari part di workspace.Map.Water
+local function waterHeight()
+    local map = workspace:FindFirstChild("Map")
+    local water = map and map:FindFirstChild("Water")
+    local height
+    for _, part in ipairs(water and water:GetDescendants() or {}) do
+        if part:IsA("BasePart") then
+            local top = part.Position.Y + part.Size.Y / 2
+            height = height and math.max(height, top) or top
+        end
+    end
+    return height
+end
+
+local function removePlatform()
+    if platform then
+        platform:Destroy()
+        platform = nil
+    end
+end
+
+local function createPlatform()
+    removePlatform()
+    local _, _, root = character()
+    local height = waterHeight() or (root and root.Position.Y - 3.5)
+    if not height then return false end
+    platform = Instance.new("Part")
+    platform.Name = "AntiAir"
+    platform.Anchored = true
+    platform.Transparency = 1
+    platform.Size = Vector3.new(60, 1, 60)
+    platform.CFrame = CFrame.new(0, height - 0.5, 0)
+    platform.Parent = workspace
+    return true
+end
+
+local function followPlatform()
+    local _, _, root = character()
+    if not (platform and root) then return end
+    local y = platform.Position.Y
+    platform.CFrame = CFrame.new(root.Position.X, y, root.Position.Z)
+    -- sudah terlanjur di bawah permukaan: angkat kembali
+    if root.Position.Y < y then
+        root.CFrame = root.CFrame + Vector3.new(0, y + 5 - root.Position.Y, 0)
+        root.AssemblyLinearVelocity = Vector3.new()
+    end
+end
+
+local active = false
+table.insert(connections, RunService.Heartbeat:Connect(function()
+    if active then followPlatform() end
+end))
+
+makeSwitch(6, "Anti Air", function(on)
+    active = on and createPlatform()
+    if not on then
+        removePlatform()
+    elseif not active then
+        setStatus("Tinggi air tidak diketahui, coba lagi")
+    end
+end)
+
+stopAntiWater = function()
+    active = false
+    removePlatform()
+end
+end
+
+-- Anti Pukul: posisi ditahan sebentar saat ada dorongan atau ragdoll
+local stopAntiPukul
+do
+local SETTINGS = {
+    standingLimit = 8,  -- kecepatan datar saat diam yang dianggap dorongan
+    movingFactor = 1.6, -- saat berjalan: di atas WalkSpeed * ini
+    riseLimit = 70,     -- kecepatan naik yang dianggap lemparan
+    holdTime = 0.4,     -- lama posisi ditahan setelah terkena (detik)
+}
+
+local function isKnockback(x, y, z, moving, walkSpeed)
+    local limit = moving and math.max(walkSpeed * SETTINGS.movingFactor, walkSpeed + 8)
+        or SETTINGS.standingLimit
+    return math.sqrt(x * x + z * z) > limit or y > SETTINGS.riseLimit
+end
+
+local DOWNED = {
+    [Enum.HumanoidStateType.Ragdoll] = true,
+    [Enum.HumanoidStateType.FallingDown] = true,
+    [Enum.HumanoidStateType.Physics] = true,
+}
+local FORCES = { "BodyVelocity", "BodyForce", "BodyThrust", "LinearVelocity", "VectorForce" }
+
+local enabled = false
+local safe, holdUntil, current = nil, 0, nil
+
+local function setStates(humanoid, allowed)
+    humanoid:SetStateEnabled(Enum.HumanoidStateType.Ragdoll, allowed)
+    humanoid:SetStateEnabled(Enum.HumanoidStateType.FallingDown, allowed)
+end
+
+local function removeForces(model)
+    for _, item in ipairs(model:GetDescendants()) do
+        for _, class in ipairs(FORCES) do
+            if item:IsA(class) then
+                item:Destroy()
+                break
+            end
+        end
+    end
+end
+
+local function restoreJoints(model)
+    for _, item in ipairs(model:GetDescendants()) do
+        if item:IsA("Motor6D") then
+            item.Enabled = true
+        elseif item:IsA("BallSocketConstraint") then
+            item.Enabled = false
+        end
+    end
+end
+
+local function protect()
+    local model = LocalPlayer.Character
+    local humanoid = model and model:FindFirstChildOfClass("Humanoid")
+    local root = model and model:FindFirstChild("HumanoidRootPart")
+    if not (enabled and humanoid and root) or humanoid.Health <= 0 then
+        safe = nil
+        return
+    end
+    if model ~= current then
+        current, safe, holdUntil = model, nil, 0
+    end
+    setStates(humanoid, false)
+
+    local velocity = root.AssemblyLinearVelocity
+    local hit = DOWNED[humanoid:GetState()] or humanoid.PlatformStand
+        or isKnockback(velocity.X, velocity.Y, velocity.Z,
+            humanoid.MoveDirection.Magnitude > 0.1, humanoid.WalkSpeed)
+    local now = os.clock()
+    if hit and safe then holdUntil = now + SETTINGS.holdTime end
+
+    if safe and now < holdUntil then
+        removeForces(model)
+        restoreJoints(model)
+        humanoid.PlatformStand = false
+        humanoid.Sit = false
+        humanoid:ChangeState(Enum.HumanoidStateType.GettingUp)
+        root.CFrame = safe
+        root.AssemblyLinearVelocity = Vector3.new()
+        root.AssemblyAngularVelocity = Vector3.new()
+    elseif not hit then
+        safe = root.CFrame
+    end
+end
+
+table.insert(connections, RunService.Stepped:Connect(protect))
+table.insert(connections, RunService.Heartbeat:Connect(protect))
+
+local function restore()
+    local model = LocalPlayer.Character
+    local humanoid = model and model:FindFirstChildOfClass("Humanoid")
+    if humanoid then setStates(humanoid, true) end
+end
+
+makeSwitch(0, "Anti Pukul", function(on)
+    enabled = on
+    safe, holdUntil = nil, 0
+    if not on then restore() end
+end, extraPage)
+
+stopAntiPukul = function()
+    enabled = false
+    restore()
+end
+end
+
+-- Anti AFK
+do
+local VirtualUser = game:GetService("VirtualUser")
+local enabled = true
+
+table.insert(connections, LocalPlayer.Idled:Connect(function()
+    if not enabled then return end
+    VirtualUser:CaptureController()
+    VirtualUser:ClickButton2(Vector2.new())
+    print("[anti-afk] idle terdeteksi, input dikirim")
+end))
+
+makeSwitch(1, "Anti AFK", function(on) enabled = on end, extraPage, true)
+end
+
+-- Mati / Balik Base: karakter respawn di titik spawn
+do
+local button = text("TextButton", extraPage, 0, 2 * 28, 234, 26,
+    Color3.fromRGB(200, 60, 60), "Mati / Balik Base")
+button.Activated:Connect(function()
+    local character = LocalPlayer.Character
+    local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+    if not humanoid or humanoid.Health <= 0 then return end
+    humanoid.Health = 0
+    humanoid:ChangeState(Enum.HumanoidStateType.Dead)
+end)
+end
+
+-- Auto Steal: menahan prompt milik game, jadi "Steal:Hold" dan angka urutannya dikirim game
+local stopSteal
+do
+local autoSteal, deliver, instant = false, false, false
+local baseCFrame
+local delivered = false
+local running = true
+
+local function stealPrompt()
+    local attachment = workspace.Terrain:FindFirstChild("StealPrompt")
+    return attachment and attachment:FindFirstChild("StealPrompt")
+end
+
+local PathfindingService = game:GetService("PathfindingService")
+
+local function flatDistance(a, b)
+    local x, z = a.X - b.X, a.Z - b.Z
+    return math.sqrt(x * x + z * z)
+end
+
+local function stillDelivering()
+    return running and deliver and LocalPlayer:GetAttribute("StealName") ~= nil
+end
+
+local function waypointsTo(from, goal)
+    local path = PathfindingService:CreatePath({ AgentRadius = 2, AgentHeight = 5, AgentCanJump = true })
+    local ok = pcall(function() path:ComputeAsync(from, goal) end)
+    if ok and path.Status == Enum.PathStatus.Success then
+        return path:GetWaypoints()
+    end
+    -- jalur tidak ditemukan: lari lurus dan lompati halangan
+    return { { Position = goal, Action = Enum.PathWaypointAction.Jump } }
+end
+
+-- lari (tanpa teleport) sampai dekat base; false jika terhenti
+local function runToBase()
+    local character = LocalPlayer.Character
+    local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+    local root = character and character:FindFirstChild("HumanoidRootPart")
+    if not (humanoid and root) then return false end
+    local goal = baseCFrame.Position
+    for _, waypoint in ipairs(waypointsTo(root.Position, goal)) do
+        if not stillDelivering() or humanoid.Health <= 0 then return false end
+        if waypoint.Action == Enum.PathWaypointAction.Jump then humanoid.Jump = true end
+        humanoid:MoveTo(waypoint.Position)
+        local started = os.clock()
+        while flatDistance(root.Position, waypoint.Position) > 4 do
+            if not stillDelivering() or os.clock() - started > 3 then return false end
+            task.wait()
+        end
+    end
+    return flatDistance(root.Position, goal) <= 5
+end
+
+local function step()
+    if LocalPlayer:GetAttribute("StealName") then
+        if deliver and not delivered and baseCFrame then
+            delivered = runToBase() -- jika terhenti, jalur dihitung ulang
+        end
+        return
+    end
+    delivered = false
+    if not autoSteal or LocalPlayer:GetAttribute("Hacking") then return end
+    local prompt = stealPrompt()
+    if prompt and prompt.Enabled then
+        if instant and fireproximityprompt then
+            fireproximityprompt(prompt) -- langsung memicu, tanpa menunggu HoldDuration
+        else
+            prompt:InputHoldBegin()
+            task.wait(prompt.HoldDuration + 0.1)
+            prompt:InputHoldEnd()
+        end
+        task.wait(0.5)
+    end
+end
+
+task.spawn(function()
+    while running do
+        local ok, problem = pcall(step)
+        if not ok then warn("Auto Steal: " .. tostring(problem)) end
+        task.wait(0.2)
+    end
+end)
+
+makeSwitch(3, "Auto Steal", function(on) autoSteal = on end, extraPage)
+
+makeSwitch(4, "Antar ke Base", function(on)
+    deliver = on
+    if on and not baseCFrame then setStatus("Simpan posisi base dulu") end
+end, extraPage)
+
+local saveButton = text("TextButton", extraPage, 0, 5 * 28, 115, 26, Card, "Simpan Base")
+saveButton.Activated:Connect(function()
+    local character = LocalPlayer.Character
+    local root = character and character:FindFirstChild("HumanoidRootPart")
+    if not root then return end
+    baseCFrame = root.CFrame
+    setStatus("Posisi base disimpan")
+end)
+
+local instantButton = text("TextButton", extraPage, 119, 5 * 28, 115, 26, Card, "Instant   OFF")
+instantButton.Activated:Connect(function()
+    if not fireproximityprompt then
+        setStatus("Executor tidak mendukung Instant")
+        return
+    end
+    instant = not instant
+    instantButton.Text = instant and "Instant   ON" or "Instant   OFF"
+    instantButton.BackgroundColor3 = instant and Green or Card
+end)
+
+stopSteal = function()
+    running, autoSteal, deliver = false, false, false
+end
+end
+
+-- Speed Run: menimpa WalkSpeed, nilai asli game dikembalikan saat dimatikan
+local stopSpeed
+do
+local SPEEDS = { 30, 45, 60, 80, 100 }
+local index, enabled = 1, false
+local normalSpeed, appliedSpeed
+
+local function humanoidOf()
+    local character = LocalPlayer.Character
+    return character and character:FindFirstChildOfClass("Humanoid")
+end
+
+local function restore()
+    local humanoid = humanoidOf()
+    if humanoid and normalSpeed then humanoid.WalkSpeed = normalSpeed end
+    normalSpeed, appliedSpeed = nil, nil
+end
+
+table.insert(connections, RunService.Heartbeat:Connect(function()
+    local humanoid = humanoidOf()
+    if not (enabled and humanoid) or LocalPlayer:GetAttribute("Hacking") then return end
+    -- game mengubah kecepatan (alat, membawa pet): ingat sebagai nilai asli
+    if humanoid.WalkSpeed ~= SPEEDS[index] then
+        -- nilai yang kita pasang sendiri bukan kecepatan asli
+        if humanoid.WalkSpeed ~= appliedSpeed then normalSpeed = humanoid.WalkSpeed end
+        appliedSpeed = SPEEDS[index]
+        humanoid.WalkSpeed = appliedSpeed
+    end
+end))
+
+local toggle = text("TextButton", extraPage, 0, 6 * 28, 115, 26, Card, "Speed   OFF")
+local value = text("TextButton", extraPage, 119, 6 * 28, 115, 26, Card, "Kecepatan " .. SPEEDS[1])
+
+toggle.Activated:Connect(function()
+    enabled = not enabled
+    toggle.Text = enabled and "Speed   ON" or "Speed   OFF"
+    toggle.BackgroundColor3 = enabled and Green or Card
+    if not enabled then restore() end
+end)
+
+value.Activated:Connect(function()
+    index = index % #SPEEDS + 1
+    value.Text = "Kecepatan " .. SPEEDS[index]
+end)
+
+stopSpeed = function()
+    enabled = false
+    restore()
+end
+end
+
 env.AutoRollBuyStop = function()
+    stopSpeed()
+    stopSteal()
+    stopAntiPukul()
+    stopAntiWater()
     stopEsp()
     stopPlayerEsp()
     rollToken, buyToken, collectToken = nil, nil, nil
