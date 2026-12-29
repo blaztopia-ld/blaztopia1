@@ -1,6 +1,9 @@
 -- Barang yang langsung ada di daftar beli. Barang lain yang muncul saat
 -- roll ditambahkan otomatis. Semua mulai dalam keadaan mati.
-local ItemNames = { "Dragonscale Wall", "Void Stone Wall", "Celestial Wall" }
+local ItemNames = {
+    "Dragonscale Wall", "Void Stone Wall", "Celestial Wall",
+    "Galaxy Wall", "Laser Turret", "Thunder Plate",
+}
 
 local Config = {
     -- Angka dari log Cobalt. Roll berulang terbukti jalan dengan angka tetap;
