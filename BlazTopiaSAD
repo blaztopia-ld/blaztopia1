@@ -1,0 +1,731 @@
+-- Barang yang langsung ada di daftar beli. Barang lain yang muncul saat
+-- roll ditambahkan otomatis. Semua mulai dalam keadaan mati.
+local ItemNames = { "Dragonscale Wall", "Void Stone Wall", "Celestial Wall" }
+
+local Config = {
+    -- Angka dari log Cobalt. Roll berulang terbukti jalan dengan angka tetap;
+    -- untuk Buy, pemakaian ulang angkanya belum diuji.
+    RollNumber = 347075392,
+    BuyNumber = 199728728,
+    RollDelay = 1.0,
+    BuyWait = 3.0,   -- jeda dari Roll:Start sampai mencoba beli
+    RetryWait = 1.5,
+    MaxTries = 4,
+    CollectEvery = 30.0, -- jeda antar putaran kutip
+    CollectGap = 0.3,    -- jeda antar stand
+    HackZoneFraction = 0.7, -- tap hanya di 70% bagian tengah zona hijau
+    HackTapGap = 0,         -- 0 = instant; naikkan jika server menolak
+    HackStartGap = 2,       -- jeda antar percobaan auto start
+}
+
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local RunService = game:GetService("RunService")
+local Event = ReplicatedStorage.Shared.Remotes.RemoteEvent
+local LocalPlayer = Players.LocalPlayer
+
+local env = getgenv and getgenv() or _G
+if env.AutoRollBuyStop then env.AutoRollBuyStop() end
+if env.AutoHackStop then env.AutoHackStop() end -- matikan auto_hack.lua versi terpisah
+if env.PetEspStop then env.PetEspStop() end -- matikan pet_esp.lua versi terpisah
+if env.PlayerEspStop then env.PlayerEspStop() end -- matikan player_esp.lua versi terpisah
+
+local rollToken, buyToken, collectToken
+local stands = {} -- [instance stand] = angka dari kutipan manual
+local teleport = false
+local setStatus -- diisi setelah menu dibuat
+
+-- Hook dipasang sekali saja; saat script diulang hanya penerimanya yang diganti.
+env.AutoRollBuyCapture = function(number, stand)
+    local previous = stands[stand]
+    stands[stand] = number
+    local note = previous == nil and "Stand baru: "
+        or previous == number and "Angka sama: " or "Angka BERUBAH: "
+    print(note .. tostring(number))
+    task.defer(function() setStatus(note .. tostring(number)) end)
+end
+local canHook = hookmetamethod and getnamecallmethod and checkcaller
+if canHook and not env.AutoRollBuyHooked then
+    local original
+    original = hookmetamethod(game, "__namecall", function(self, ...)
+        if self == Event and not checkcaller() and getnamecallmethod() == "FireServer" then
+            local command, number, stand = ...
+            if command == "PetStand:Collect" and env.AutoRollBuyCapture then
+                env.AutoRollBuyCapture(number, stand)
+            end
+        end
+        return original(self, ...)
+    end)
+    env.AutoRollBuyHooked = true
+end
+-- game juga bisa memanggil lewat Event.FireServer, yang tidak lewat __namecall
+if canHook and hookfunction and not env.AutoRollBuyFunctionHooked then
+    local original
+    original = hookfunction(Event.FireServer, function(self, ...)
+        if self == Event and not checkcaller() then
+            local command, number, stand = ...
+            if command == "PetStand:Collect" and env.AutoRollBuyCapture then
+                env.AutoRollBuyCapture(number, stand)
+            end
+        end
+        return original(self, ...)
+    end)
+    env.AutoRollBuyFunctionHooked = true
+end
+local pending = {} -- [slot] = nama barang yang sedang dicoba dibeli
+
+local selected = {} -- [nama huruf kecil] = true
+local rows = {}     -- [nama huruf kecil] = { button, name }
+local rowCount = 0
+
+local function isWanted(name)
+    return selected[string.lower(tostring(name))] == true
+end
+
+local function tryBuy(slot, name)
+    local token = buyToken
+    local offer = { name = name }
+    pending[slot] = offer
+    task.spawn(function()
+        task.wait(Config.BuyWait)
+        for _ = 1, Config.MaxTries do
+            if buyToken ~= token or pending[slot] ~= offer then return end
+            if not isWanted(name) then
+                pending[slot] = nil
+                return
+            end
+            Event:FireServer("Roll:Buy", Config.BuyNumber, slot)
+            task.wait(Config.RetryWait)
+        end
+        if pending[slot] == offer then
+            pending[slot] = nil
+            warn("Gagal membeli: " .. name)
+        end
+    end)
+end
+
+local addItem -- diisi setelah panel dibuat
+
+local connection = Event.OnClientEvent:Connect(function(command, userId, _, names, prices)
+    if userId ~= LocalPlayer.UserId then return end
+    if command == "Roll:Bought" then
+        -- argumen keempat Roll:Bought adalah nomor slot
+        if pending[names] then
+            print("Terbeli: " .. pending[names].name)
+            pending[names] = nil
+        end
+    elseif command == "Roll:Start" and type(names) == "table" then
+        table.clear(pending)
+        for slot, name in pairs(names) do
+            local price = type(prices) == "table" and prices[slot]
+            print("Muncul: " .. tostring(name) .. " harga " .. tostring(price))
+            addItem(tostring(name))
+            if buyToken and isWanted(name) then tryBuy(slot, name) end
+        end
+    end
+end)
+
+local UserInputService = game:GetService("UserInputService")
+
+local Width, HeaderHeight, FullHeight = 250, 34, 290
+local Dark = Color3.fromRGB(24, 25, 31)
+local Card = Color3.fromRGB(39, 41, 51)
+local Accent = Color3.fromRGB(88, 101, 242)
+local Green = Color3.fromRGB(46, 160, 96)
+
+local gui = Instance.new("ScreenGui")
+gui.Name = "AutoRollBuy"
+gui.ResetOnSpawn = false
+gui.Parent = gethui and gethui() or LocalPlayer:WaitForChild("PlayerGui")
+
+local function create(class, parent, x, y, width, height, color)
+    local object = Instance.new(class)
+    object.Position = UDim2.fromOffset(x, y)
+    object.Size = UDim2.fromOffset(width, height)
+    object.BorderSizePixel = 0
+    if color then
+        object.BackgroundColor3 = color
+        local corner = Instance.new("UICorner")
+        corner.CornerRadius = UDim.new(0, 8)
+        corner.Parent = object
+    else
+        object.BackgroundTransparency = 1
+    end
+    object.Parent = parent
+    return object
+end
+
+local function text(class, parent, x, y, width, height, color, value)
+    local object = create(class, parent, x, y, width, height, color)
+    object.Text = value
+    object.TextColor3 = Color3.new(1, 1, 1)
+    object.TextSize = 14
+    object.Font = Enum.Font.GothamMedium
+    return object
+end
+
+local window = create("Frame", gui, 20, 20, Width, FullHeight, Dark)
+window.Active = true
+local header = create("Frame", window, 0, 0, Width, HeaderHeight, Accent)
+header.Active = true
+text("TextLabel", header, 10, 0, 170, HeaderHeight, nil, "Blaz Topia")
+local minimizeButton = text("TextButton", header, Width - 66, 4, 28, 26, Dark, "—")
+local closeButton = text("TextButton", header, Width - 34, 4, 28, 26, Dark, "X")
+
+local content = create("Frame", window, 0, HeaderHeight, Width, FullHeight - HeaderHeight)
+local mainTab = text("TextButton", content, 8, 6, 74, 28, Accent, "Utama")
+local itemTab = text("TextButton", content, 88, 6, 74, 28, Card, "Barang")
+local espTab = text("TextButton", content, 168, 6, 74, 28, Card, "ESP")
+local mainPage = create("Frame", content, 8, 40, 234, 192)
+local list = create("ScrollingFrame", content, 8, 40, 234, 192, Card)
+list.CanvasSize = UDim2.fromOffset(0, 0)
+list.ScrollBarThickness = 5
+list.Visible = false
+local espPage = create("Frame", content, 8, 40, 234, 192)
+espPage.Visible = false
+local status = text("TextLabel", content, 8, 234, 234, 20, nil, "Siap")
+status.TextSize = 12
+setStatus = function(value) status.Text = value end
+
+local function showPage(page, tab)
+    for _, each in ipairs({ mainPage, list, espPage }) do each.Visible = each == page end
+    for _, each in ipairs({ mainTab, itemTab, espTab }) do
+        each.BackgroundColor3 = each == tab and Accent or Card
+    end
+end
+mainTab.Activated:Connect(function() showPage(mainPage, mainTab) end)
+itemTab.Activated:Connect(function() showPage(list, itemTab) end)
+espTab.Activated:Connect(function() showPage(espPage, espTab) end)
+
+minimizeButton.Activated:Connect(function()
+    content.Visible = not content.Visible
+    window.Size = UDim2.fromOffset(Width, content.Visible and FullHeight or HeaderHeight)
+    minimizeButton.Text = content.Visible and "—" or "+"
+end)
+
+-- geser menu lewat judul (sentuh atau mouse)
+local dragInput, dragStart, startPosition
+local connections = { connection }
+header.InputBegan:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.Touch
+        or input.UserInputType == Enum.UserInputType.MouseButton1 then
+        dragInput, dragStart, startPosition = input, input.Position, window.Position
+    end
+end)
+table.insert(connections, UserInputService.InputChanged:Connect(function(input)
+    if not dragInput then return end
+    local isMouse = dragInput.UserInputType == Enum.UserInputType.MouseButton1
+        and input.UserInputType == Enum.UserInputType.MouseMovement
+    if input ~= dragInput and not isMouse then return end
+    local delta = input.Position - dragStart
+    window.Position = UDim2.new(startPosition.X.Scale, startPosition.X.Offset + delta.X,
+        startPosition.Y.Scale, startPosition.Y.Offset + delta.Y)
+end))
+table.insert(connections, UserInputService.InputEnded:Connect(function(input)
+    if input == dragInput
+        or (dragInput and input.UserInputType == Enum.UserInputType.MouseButton1) then
+        dragInput = nil
+    end
+end))
+
+local function makeSwitch(row, label, onChange)
+    local button = text("TextButton", mainPage, 0, row * 32, 234, 28, Card, label .. "   OFF")
+    local on = false
+    button.Activated:Connect(function()
+        on = not on
+        button.Text = label .. (on and "   ON" or "   OFF")
+        button.BackgroundColor3 = on and Green or Card
+        onChange(on)
+    end)
+end
+
+local function refreshRows()
+    for key, row in pairs(rows) do
+        row.button.Text = row.name .. (selected[key] and "  [√]" or "  [ ]")
+        row.button.BackgroundColor3 = selected[key] and Green or Dark
+    end
+end
+
+addItem = function(name)
+    local key = string.lower(name)
+    if rows[key] then return end
+    local button = text("TextButton", list, 4, 4 + rowCount * 34, 222, 30, Dark, "")
+    rows[key] = { button = button, name = name }
+    rowCount = rowCount + 1
+    list.CanvasSize = UDim2.fromOffset(0, rowCount * 34 + 8)
+    button.Activated:Connect(function()
+        selected[key] = not selected[key] or nil
+        refreshRows()
+    end)
+    refreshRows()
+end
+
+for _, name in ipairs(ItemNames) do addItem(name) end
+
+makeSwitch(0, "Auto Roll", function(on)
+    if not on then
+        rollToken = nil
+        return
+    end
+    local token = {}
+    rollToken = token
+    task.spawn(function()
+        while rollToken == token do
+            -- jangan roll lagi selagi pembelian belum selesai
+            if next(pending) == nil then
+                Event:FireServer("Roll:Roll", Config.RollNumber)
+            end
+            task.wait(Config.RollDelay)
+        end
+    end)
+end)
+
+makeSwitch(1, "Auto Buy", function(on)
+    buyToken = on and {} or nil
+    if not on then
+        table.clear(pending)
+    elseif next(selected) == nil then
+        setStatus("Centang barang di tab Barang")
+    end
+end)
+
+local function collectAll(token)
+    -- pindah atau kutip di tengah hack bisa membatalkan hack
+    if LocalPlayer:GetAttribute("Hacking") then return end
+    local character = LocalPlayer.Character
+    local root = character and character:FindFirstChild("HumanoidRootPart")
+    local origin = teleport and root and root.CFrame
+    local count = 0
+    for stand, number in pairs(table.clone(stands)) do
+        if collectToken ~= token or LocalPlayer:GetAttribute("Hacking") then break end
+        if stand.Parent then
+            if origin then
+                root.CFrame = stand:GetPivot() + Vector3.new(0, 3, 0)
+                task.wait(Config.CollectGap)
+            end
+            Event:FireServer("PetStand:Collect", number, stand)
+            count = count + 1
+            task.wait(Config.CollectGap)
+        else
+            stands[stand] = nil
+        end
+    end
+    if origin then root.CFrame = origin end
+    setStatus(count > 0 and ("Kutip dikirim: " .. count .. " stand")
+        or "Kutip manual tiap stand 1x dulu")
+end
+
+makeSwitch(2, "Auto Kutip", function(on)
+    if not on then
+        collectToken = nil
+        return
+    end
+    if not canHook then
+        setStatus("Executor tidak mendukung hook")
+        return
+    end
+    local token = {}
+    collectToken = token
+    task.spawn(function()
+        while collectToken == token do
+            local ok, problem = pcall(collectAll, token)
+            if not ok then warn("Auto Kutip: " .. tostring(problem)) end
+            local waited = 0
+            repeat
+                task.wait(1)
+                waited = waited + 1
+            until collectToken ~= token or waited >= Config.CollectEvery
+        end
+    end)
+end)
+
+makeSwitch(3, "Pindah ke stand", function(on) teleport = on end)
+
+-- Auto Hack: tap dikirim lewat fungsi game, jadi angka urutan dan waktunya dari game.
+local hackTap, hackStart = false, false
+local lastTap, lastStart = 0, 0
+local HackConfig, HackClient, tapFunction
+local getUpvalues = (debug and debug.getupvalues) or getupvalues
+
+local function loadHack()
+    if tapFunction then return end
+    assert(getgc and getUpvalues, "executor tidak mendukung getgc/getupvalues")
+    HackConfig = require(ReplicatedStorage.Shared.Config.HackConfig)
+    for _, value in ipairs(getgc(true)) do
+        if type(value) == "table"
+            and type(rawget(value, "press")) == "function"
+            and type(rawget(value, "isHacking")) == "function"
+            and type(rawget(value, "stopPractice")) == "function"
+            and type(rawget(value, "promptHeld")) == "function" then
+            HackClient = value
+            break
+        end
+    end
+    assert(HackClient, "HackServiceClient tidak ditemukan")
+    for _, value in pairs(getUpvalues(HackClient.press)) do
+        if type(value) == "function" then tapFunction = value end
+    end
+    assert(tapFunction, "fungsi tap tidak ditemukan")
+end
+
+local function currentSession()
+    for _, value in pairs(getUpvalues(tapFunction)) do
+        if type(value) == "table" and rawget(value, "meter") and rawget(value, "predicted") then
+            return value
+        end
+    end
+end
+
+local function shouldTap(meter, time)
+    if not HackConfig.canPress(meter, time) then return false end
+    local offset = math.abs(HackConfig.pointerAt(meter, time) - HackConfig.CENTER)
+    return offset <= HackConfig.halfOf(meter) * Config.HackZoneFraction
+end
+
+local function hackStep()
+    local session = currentSession()
+    local now = os.clock()
+    if session then
+        if hackTap and session.id and session.shownT and not session.done
+            and now - lastTap >= Config.HackTapGap
+            and shouldTap(session.meter, session.shownT) then
+            lastTap = now
+            HackClient.press()
+        end
+    elseif hackStart and fireproximityprompt and now - lastStart >= Config.HackStartGap then
+        local attachment = workspace.Terrain:FindFirstChild("HackPrompt")
+        local prompt = attachment and attachment:FindFirstChild("HackPrompt")
+        if prompt and prompt.Enabled then
+            lastStart = now
+            fireproximityprompt(prompt)
+        end
+    end
+end
+
+local function updateHackLoop()
+    RunService:UnbindFromRenderStep("AutoHack")
+    if not (hackTap or hackStart) then return end
+    local ok, problem = pcall(loadHack)
+    if not ok then
+        warn("Auto Hack: " .. tostring(problem))
+        setStatus("Auto Hack gagal, cek /console")
+        return
+    end
+    -- harus jalan setelah render step "HackMeter" milik game, yang mengisi shownT
+    RunService:BindToRenderStep("AutoHack", Enum.RenderPriority.Last.Value + 1, hackStep)
+end
+
+makeSwitch(4, "Auto Hack", function(on)
+    hackTap = on
+    updateHackLoop()
+end)
+
+makeSwitch(5, "Auto Start Hack", function(on)
+    hackStart = on
+    updateHackLoop()
+end)
+
+-- Pet ESP
+-- Sumber data: atribut OwnerUserId/OwnerName pada plot, atribut Pet/PetMutation
+-- pada "Pet Stand", dan teks Rarity pada model di workspace.StandPets.
+local stopEsp
+do
+local SHOWN = {
+    Mythical = Color3.fromRGB(255, 70, 70),
+    Godly = Color3.fromRGB(255, 205, 40),
+    Secret = Color3.fromRGB(190, 110, 255),
+    Divine = Color3.fromRGB(60, 225, 255),
+}
+local RARITY_ORDER = { "Mythical", "Godly", "Secret", "Divine" }
+local SCAN_EVERY = 3
+local selected = { Mythical = true, Godly = true, Secret = true, Divine = true }
+
+local rarityByPet = {}
+
+-- Cadangan untuk pet yang modelnya belum dimuat. Bentuk config belum dilihat,
+-- jadi hanya tabel yang punya field Rarity/rarity yang dipakai.
+local function learnFromTable(data, key, depth, seen)
+    if type(data) ~= "table" or depth > 4 or seen[data] then return end
+    seen[data] = true
+    local rarity = rawget(data, "rarity") or rawget(data, "Rarity")
+    local name = rawget(data, "name") or rawget(data, "Name") or key
+    if type(rarity) == "string" and type(name) == "string" then
+        rarityByPet[name] = rarity
+    end
+    for childKey, child in pairs(data) do
+        learnFromTable(child, childKey, depth + 1, seen)
+    end
+end
+
+local function learnFromConfig()
+    local shared = ReplicatedStorage:FindFirstChild("Shared")
+    local folder = shared and shared:FindFirstChild("Config")
+    if not folder then return end
+    for _, module in ipairs(folder:GetDescendants()) do
+        if module:IsA("ModuleScript") and string.find(module.Name, "Pet") then
+            local ok, data = pcall(require, module)
+            if ok then learnFromTable(data, nil, 0, {}) end
+        end
+    end
+end
+
+-- label yang tampil di game lebih dipercaya daripada config
+local function learnFromModels()
+    for _, folderName in ipairs({ "StandPets", "WildPetModels" }) do
+        local folder = workspace:FindFirstChild(folderName)
+        for _, model in ipairs(folder and folder:GetChildren() or {}) do
+            local label = model:FindFirstChild("Rarity", true)
+            if label and label:IsA("TextLabel") and label.Text ~= "" then
+                rarityByPet[model.Name] = label.Text
+            end
+        end
+    end
+end
+
+local enabled, learned = false, false
+local loopToken
+
+-- BillboardGui tidak digambar jika berada di dalam ScreenGui, jadi pakai Folder
+local markers = Instance.new("Folder")
+markers.Name = "BlazTopiaEsp"
+markers.Parent = gui.Parent
+
+local espSwitch = text("TextButton", espPage, 0, 0, 115, 28, Card, "Pet ESP   OFF")
+local scroll = create("ScrollingFrame", espPage, 0, 96, 234, 96, Card)
+scroll.CanvasSize = UDim2.fromOffset(0, 0)
+scroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
+scroll.ScrollBarThickness = 5
+local summary = text("TextLabel", scroll, 6, 4, 218, 0, nil, "ESP mati")
+summary.AutomaticSize = Enum.AutomaticSize.Y
+summary.TextSize = 12
+summary.TextWrapped = true
+summary.TextXAlignment = Enum.TextXAlignment.Left
+summary.TextYAlignment = Enum.TextYAlignment.Top
+
+local function addMarker(stand, caption, color)
+    local board = Instance.new("BillboardGui")
+    board.Adornee = stand
+    board.AlwaysOnTop = true
+    board.Size = UDim2.fromOffset(150, 34)
+    board.StudsOffset = Vector3.new(0, 5, 0)
+    local label = text("TextLabel", board, 0, 0, 150, 34, nil, caption)
+    label.TextColor3 = color
+    label.TextStrokeTransparency = 0
+    label.TextScaled = true
+    board.Parent = markers
+end
+
+local function scan()
+    markers:ClearAllChildren()
+    learnFromModels()
+    local plots = workspace.Map.Plots
+    local lines, unknown = {}, {}
+    for _, plot in ipairs(plots:GetChildren()) do
+        local builds = plot:FindFirstChild("Builds")
+        if builds and plot:GetAttribute("OwnerUserId") ~= LocalPlayer.UserId then
+            local owner = plot:GetAttribute("OwnerName") or plot.Name
+            local counts, order = {}, {}
+            for _, stand in ipairs(builds:GetChildren()) do
+                local pet = stand:GetAttribute("Pet")
+                if pet then
+                    local rarity = rarityByPet[pet]
+                    if not rarity then
+                        unknown[pet] = true
+                    elseif SHOWN[rarity] and selected[rarity] then
+                        local mutation = stand:GetAttribute("PetMutation")
+                        local title = rarity .. " " .. (mutation and (mutation .. " ") or "") .. pet
+                        if not counts[title] then
+                            order[#order + 1] = title
+                        end
+                        counts[title] = (counts[title] or 0) + 1
+                        addMarker(stand, owner .. "\n" .. title, SHOWN[rarity])
+                    end
+                end
+            end
+            if #order > 0 then
+                lines[#lines + 1] = "== " .. owner .. " =="
+                table.sort(order)
+                for _, title in ipairs(order) do
+                    lines[#lines + 1] = title .. " x" .. counts[title]
+                end
+            end
+        end
+    end
+    if #lines == 0 then lines[1] = "Tidak ada pet dari rarity yang dicentang" end
+    for pet in pairs(unknown) do
+        lines[#lines + 1] = "Rarity belum diketahui: " .. pet
+    end
+    summary.Text = table.concat(lines, "\n")
+end
+
+local function refresh()
+    if not enabled then return end
+    local ok, problem = pcall(scan)
+    if not ok then warn("Pet ESP: " .. tostring(problem)) end
+end
+
+for index, rarity in ipairs(RARITY_ORDER) do
+    local button = text("TextButton", espPage, ((index - 1) % 2) * 119,
+        32 + math.floor((index - 1) / 2) * 31, 115, 28, Card, rarity .. " [√]")
+    button.TextColor3 = SHOWN[rarity]
+    button.Activated:Connect(function()
+        selected[rarity] = not selected[rarity]
+        button.Text = rarity .. (selected[rarity] and " [√]" or " [ ]")
+        refresh()
+    end)
+end
+
+espSwitch.Activated:Connect(function()
+    enabled = not enabled
+    espSwitch.Text = enabled and "Pet ESP   ON" or "Pet ESP   OFF"
+    espSwitch.BackgroundColor3 = enabled and Green or Card
+    if not enabled then
+        loopToken = nil
+        markers:ClearAllChildren()
+        summary.Text = "ESP mati"
+        return
+    end
+    local token = {}
+    loopToken = token
+    task.spawn(function()
+        if not learned then
+            learned = true
+            learnFromConfig()
+        end
+        while loopToken == token do
+            refresh()
+            task.wait(SCAN_EVERY)
+        end
+    end)
+end)
+
+stopEsp = function()
+    enabled, loopToken = false, nil
+    markers:Destroy()
+end
+end
+
+-- ESP Player
+local stopPlayerEsp
+do
+local UPDATE_EVERY = 0.2
+local COLOR = Color3.fromRGB(0, 255, 140)
+
+-- Folder sendiri: BillboardGui di dalam ScreenGui tidak digambar
+local folder = Instance.new("Folder")
+folder.Name = "BlazTopiaPlayerEsp"
+folder.Parent = gui.Parent
+
+local entries = {} -- [Player] = { highlight, board, label }
+local enabled = false
+local loopToken
+
+local function remove(player)
+    local entry = entries[player]
+    if not entry then return end
+    entry.highlight:Destroy()
+    entry.board:Destroy()
+    entries[player] = nil
+end
+
+local function create()
+    local highlight = Instance.new("Highlight")
+    highlight.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+    highlight.FillColor = COLOR
+    highlight.FillTransparency = 0.7
+    highlight.OutlineColor = COLOR
+    highlight.Parent = folder
+
+    local board = Instance.new("BillboardGui")
+    board.AlwaysOnTop = true
+    board.Size = UDim2.fromOffset(180, 34)
+    board.StudsOffset = Vector3.new(0, 3.5, 0)
+    board.Parent = folder
+
+    local label = Instance.new("TextLabel")
+    label.Size = UDim2.fromScale(1, 1)
+    label.BackgroundTransparency = 1
+    label.TextColor3 = COLOR
+    label.TextStrokeTransparency = 0
+    label.TextSize = 13
+    label.Parent = board
+
+    return { highlight = highlight, board = board, label = label }
+end
+
+local function update(player)
+    local character = player.Character
+    local root = character and character:FindFirstChild("HumanoidRootPart")
+    if not (enabled and root) then
+        remove(player)
+        return
+    end
+    local entry = entries[player] or create()
+    entries[player] = entry
+    entry.highlight.Adornee = character
+    entry.board.Adornee = root
+
+    local lines = { player.DisplayName }
+    local details = {}
+    local myCharacter = LocalPlayer.Character
+    local myRoot = myCharacter and myCharacter:FindFirstChild("HumanoidRootPart")
+    if myRoot then
+        details[#details + 1] = math.floor((root.Position - myRoot.Position).Magnitude) .. " stud"
+    end
+    local humanoid = character:FindFirstChildOfClass("Humanoid")
+    if humanoid then
+        details[#details + 1] = "HP " .. math.floor(humanoid.Health)
+    end
+    lines[2] = table.concat(details, " | ")
+    entry.label.Text = table.concat(lines, "\n")
+end
+
+local function updateAll()
+    for _, player in ipairs(Players:GetPlayers()) do
+        if player ~= LocalPlayer then update(player) end
+    end
+end
+
+table.insert(connections, Players.PlayerRemoving:Connect(remove))
+
+local switch = text("TextButton", espPage, 119, 0, 115, 28, Card, "Player   OFF")
+switch.Activated:Connect(function()
+    enabled = not enabled
+    switch.Text = enabled and "Player   ON" or "Player   OFF"
+    switch.BackgroundColor3 = enabled and Green or Card
+    if not enabled then
+        loopToken = nil
+        updateAll() -- menghapus semua tanda
+        return
+    end
+    local token = {}
+    loopToken = token
+    task.spawn(function()
+        while loopToken == token do
+            local ok, problem = pcall(updateAll)
+            if not ok then warn("ESP Player: " .. tostring(problem)) end
+            task.wait(UPDATE_EVERY)
+        end
+    end)
+end)
+
+stopPlayerEsp = function()
+    enabled, loopToken = false, nil
+    table.clear(entries)
+    folder:Destroy()
+end
+end
+
+env.AutoRollBuyStop = function()
+    stopEsp()
+    stopPlayerEsp()
+    rollToken, buyToken, collectToken = nil, nil, nil
+    hackTap, hackStart = false, false
+    RunService:UnbindFromRenderStep("AutoHack")
+    env.AutoRollBuyCapture = nil
+    table.clear(pending)
+    for _, each in ipairs(connections) do each:Disconnect() end
+    gui:Destroy()
+end
+
+closeButton.Activated:Connect(env.AutoRollBuyStop)
