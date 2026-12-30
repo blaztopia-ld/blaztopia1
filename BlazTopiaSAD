@@ -3,6 +3,14 @@
 local ItemNames = {
     "Dragonscale Wall", "Void Stone Wall", "Celestial Wall",
     "Galaxy Wall", "Laser Turret", "Thunder Plate",
+    -- tembok dan pintu dari menu Index
+    "Void Stone Laser Door", "Celestial Laser Door", "Galaxy Laser Door",
+    "Hacker Wall", "Hacker Laser Door", "Demon Wall", "Demon Laser Door",
+    "Heavenly Wall",
+    -- pertahanan dari menu Index
+    "Royal Crossbow", "Royal Guard", "Beacon Siren", "Hot Coals",
+    "Dragon Cannon", "Rune Golem", "All-Seeing Eye", "Hellhound",
+    "Judgment Angel",
 }
 
 local Config = {
@@ -10,7 +18,10 @@ local Config = {
     -- untuk Buy, pemakaian ulang angkanya belum diuji.
     RollNumber = 347075392,
     BuyNumber = 199728728,
-    RollDelay = 1.0,
+    RollGap = 0.3,     -- jeda tambahan setelah hasil roll masuk
+    RollTimeout = 1.0, -- 0 (kirim tiap frame) pernah membuat pemain dikeluarkan server
+    -- dipakai saat Auto Buy menyala, agar roll yang menyusul tidak mengganti slot incaran
+    BuyRollTimeout = 1.0,
     BuyWait = 3.0,   -- jeda dari Roll:Start sampai mencoba beli
     RetryWait = 1.5,
     MaxTries = 4,
@@ -19,6 +30,10 @@ local Config = {
     HackZoneFraction = 0.7, -- tap hanya di 70% bagian tengah zona hijau
     HackTapGap = 0,         -- 0 = instant; naikkan jika server menolak
     HackStartGap = 2,       -- jeda antar percobaan auto start
+    LockCheckEvery = 0.5,   -- jeda cek tanda BASE LOCK READY
+    LockStay = 0.6,         -- lama berdiri di tombol kunci
+    LockRetry = 15.0,       -- jeda sebelum mencoba lagi jika tandanya masih READY!
+    LockSpawnWait = 1.0,    -- jeda setelah respawn sebelum teleport
 }
 
 local Players = game:GetService("Players")
@@ -114,6 +129,7 @@ local function tryBuy(slot, name)
 end
 
 local addItem -- diisi setelah panel dibuat
+local rollCount = 0 -- jumlah hasil roll yang sudah diterima
 
 local connection = Event.OnClientEvent:Connect(function(command, userId, _, names, prices)
     if userId ~= LocalPlayer.UserId then return end
@@ -124,6 +140,7 @@ local connection = Event.OnClientEvent:Connect(function(command, userId, _, name
             pending[names] = nil
         end
     elseif command == "Roll:Start" and type(names) == "table" then
+        rollCount = rollCount + 1
         table.clear(pending)
         for slot, name in pairs(names) do
             local price = type(prices) == "table" and prices[slot]
@@ -136,11 +153,11 @@ end)
 
 local UserInputService = game:GetService("UserInputService")
 
-local Width, HeaderHeight, FullHeight = 250, 34, 290
-local Dark = Color3.fromRGB(24, 25, 31)
-local Card = Color3.fromRGB(39, 41, 51)
-local Accent = Color3.fromRGB(88, 101, 242)
-local Green = Color3.fromRGB(46, 160, 96)
+local Width, HeaderHeight, FullHeight = 250, 34, 318
+local Dark = Color3.fromRGB(12, 12, 14)
+local Card = Color3.fromRGB(30, 28, 28)
+local Accent = Color3.fromRGB(255, 122, 0)
+local Green = Color3.fromRGB(230, 100, 0) -- warna tombol ON
 
 local gui = Instance.new("ScreenGui")
 gui.Name = "AutoRollBuy"
@@ -177,7 +194,18 @@ local window = create("Frame", gui, 20, 20, Width, FullHeight, Dark)
 window.Active = true
 local header = create("Frame", window, 0, 0, Width, HeaderHeight, Accent)
 header.Active = true
-text("TextLabel", header, 10, 0, 170, HeaderHeight, nil, "Blaz Topia")
+-- garis tepi oranye dan judul bergradasi
+local outline = Instance.new("UIStroke")
+outline.Color = Accent
+outline.Thickness = 2
+outline.Parent = window
+local gradient = Instance.new("UIGradient")
+gradient.Color = ColorSequence.new(Color3.fromRGB(255, 255, 255), Color3.fromRGB(255, 160, 110))
+gradient.Parent = header
+local title = text("TextLabel", header, 10, 0, 170, HeaderHeight, nil, "🔥 BLAZ TOPIA")
+title.Font = Enum.Font.GothamBlack
+title.TextSize = 16
+title.TextXAlignment = Enum.TextXAlignment.Left
 local minimizeButton = text("TextButton", header, Width - 66, 4, 28, 26, Dark, "—")
 local closeButton = text("TextButton", header, Width - 34, 4, 28, 26, Dark, "X")
 
@@ -186,17 +214,19 @@ local mainTab = text("TextButton", content, 8, 6, 55, 28, Accent, "Utama")
 local itemTab = text("TextButton", content, 68, 6, 55, 28, Card, "Barang")
 local espTab = text("TextButton", content, 128, 6, 55, 28, Card, "ESP")
 local extraTab = text("TextButton", content, 188, 6, 54, 28, Card, "Lain")
-local mainPage = create("Frame", content, 8, 40, 234, 192)
+local mainPage = create("Frame", content, 8, 40, 234, 220)
 local list = create("ScrollingFrame", content, 8, 40, 234, 192, Card)
 list.CanvasSize = UDim2.fromOffset(0, 0)
 list.ScrollBarThickness = 5
+list.ScrollBarImageColor3 = Accent
 list.Visible = false
 local espPage = create("Frame", content, 8, 40, 234, 192)
 espPage.Visible = false
 local extraPage = create("Frame", content, 8, 40, 234, 192)
 extraPage.Visible = false
-local status = text("TextLabel", content, 8, 234, 234, 20, nil, "Siap")
+local status = text("TextLabel", content, 8, 262, 234, 20, nil, "Siap")
 status.TextSize = 12
+status.TextColor3 = Color3.fromRGB(255, 170, 80)
 setStatus = function(value) status.Text = value end
 
 local function showPage(page, tab)
@@ -290,9 +320,18 @@ makeSwitch(0, "Auto Roll", function(on)
         while rollToken == token do
             -- jangan roll lagi selagi pembelian belum selesai
             if next(pending) == nil then
+                local seen = rollCount
+                local sent = os.clock()
                 Event:FireServer("Roll:Roll", Config.RollNumber)
+                local timeout = buyToken and Config.BuyRollTimeout or Config.RollTimeout
+                while rollToken == token and rollCount == seen
+                    and os.clock() - sent < timeout do
+                    task.wait()
+                end
+                task.wait(Config.RollGap)
+            else
+                task.wait()
             end
-            task.wait(Config.RollDelay)
         end
     end)
 end)
@@ -441,6 +480,139 @@ makeSwitch(5, "Auto Start Hack", function(on)
     hackStart = on
     updateHackLoop()
 end)
+
+-- Auto Base Lock: saat tanda di plot sendiri READY!, respawn lalu pindah ke tombol kunci
+local stopBaseLock
+do
+-- saat cooldown tandanya "READY IN m:ss", jadi hanya teks utuh "READY!" yang dipakai
+local function isReadyText(value)
+    value = string.gsub(value, "<[^>]->", "")
+    value = string.match(value, "^%s*(.-)%s*$")
+    return string.upper(value) == "READY!"
+end
+
+local lockCFrame, loopToken
+
+-- jalur objek dari log: Map.Plots.PlotN.Locks.BaseLock.Button.Attachment.Info.Timer.Label
+local function ownLock()
+    for _, plot in ipairs(workspace.Map.Plots:GetChildren()) do
+        if plot:GetAttribute("OwnerUserId") == LocalPlayer.UserId then
+            local locks = plot:FindFirstChild("Locks")
+            local baseLock = locks and locks:FindFirstChild("BaseLock")
+            local button = baseLock and baseLock:FindFirstChild("Button")
+            local node = button
+            for _, name in ipairs({ "Attachment", "Info", "Timer", "Label" }) do
+                node = node and node:FindFirstChild(name)
+            end
+            return button, node
+        end
+    end
+end
+
+-- server menolak teleport, jadi karakter berjalan; false jika terhenti
+local function walkTo(humanoid, root, goal, token)
+    local function active()
+        return loopToken == token and humanoid.Health > 0
+            and not LocalPlayer:GetAttribute("Hacking") and not LocalPlayer:GetAttribute("StealName")
+    end
+    local path = game:GetService("PathfindingService"):CreatePath({
+        AgentRadius = 2, AgentHeight = 5, AgentCanJump = true,
+    })
+    local ok = pcall(function() path:ComputeAsync(root.Position, goal) end)
+    local waypoints = ok and path.Status == Enum.PathStatus.Success and path:GetWaypoints() or {}
+    -- titik terakhir selalu tombolnya sendiri, agar benar-benar terinjak
+    waypoints[#waypoints + 1] = { Position = goal }
+    for index, waypoint in ipairs(waypoints) do
+        if not active() then return false end
+        if waypoint.Action == Enum.PathWaypointAction.Jump then humanoid.Jump = true end
+        humanoid:MoveTo(waypoint.Position)
+        local reach = index == #waypoints and 2 or 4
+        local started = os.clock()
+        while true do
+            local x, z = root.Position.X - waypoint.Position.X, root.Position.Z - waypoint.Position.Z
+            if math.sqrt(x * x + z * z) <= reach then break end
+            if not active() or os.clock() - started > 3 then return false end
+            task.wait()
+        end
+    end
+    return true
+end
+
+-- mati dulu agar respawn di base, lalu teleport ke tombol kunci
+local function lockBase()
+    -- jangan mati saat hack atau membawa pet
+    if LocalPlayer:GetAttribute("Hacking") or LocalPlayer:GetAttribute("StealName") then return false end
+    local character = LocalPlayer.Character
+    local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+    if not humanoid or humanoid.Health <= 0 then return false end
+    local token = loopToken
+    humanoid.Health = 0
+    humanoid:ChangeState(Enum.HumanoidStateType.Dead)
+
+    local started = os.clock()
+    while LocalPlayer.Character == character do
+        if loopToken ~= token or os.clock() - started > 15 then return false end
+        task.wait(0.1)
+    end
+    local fresh = LocalPlayer.Character
+    local root = fresh and fresh:WaitForChild("HumanoidRootPart", 5)
+    local newHumanoid = fresh and fresh:WaitForChild("Humanoid", 5)
+    if not (root and newHumanoid) then return false end
+    task.wait(Config.LockSpawnWait) -- tunggu game selesai menempatkan karakter
+    if loopToken ~= token then return false end
+
+    root.CFrame = lockCFrame + Vector3.new(0, 1, 0)
+    root.AssemblyLinearVelocity = Vector3.new()
+    task.wait(Config.LockStay)
+    -- ditarik kembali oleh server: lanjutkan dengan berjalan
+    if (root.Position - lockCFrame.Position).Magnitude > 6 then
+        if not walkTo(newHumanoid, root, lockCFrame.Position, token) then return false end
+        task.wait(Config.LockStay)
+    end
+    return true
+end
+
+local toggle = text("TextButton", mainPage, 0, 7 * 28, 234, 24, Card, "Auto Lock   OFF")
+local enabled = false
+
+local function step()
+    local button, label = ownLock()
+    if not (button and label) then
+        setStatus("Tombol kunci plot sendiri tidak ditemukan")
+        return 2
+    end
+    if not isReadyText(label.Text) then
+        toggle.Text = "Auto Lock   " .. label.Text
+        return Config.LockCheckEvery
+    end
+    toggle.Text = "Auto Lock   ON"
+    lockCFrame = CFrame.new(button.Position + Vector3.new(0, 3, 0))
+    if lockBase() then setStatus("Tombol kunci diinjak") end
+    -- jeda agar tidak mati berulang jika tandanya belum berubah
+    return Config.LockRetry
+end
+
+toggle.Activated:Connect(function()
+    enabled = not enabled
+    toggle.Text = enabled and "Auto Lock   ON" or "Auto Lock   OFF"
+    toggle.BackgroundColor3 = enabled and Green or Card
+    loopToken = nil
+    if not enabled then return end
+    local token = {}
+    loopToken = token
+    task.spawn(function()
+        while loopToken == token do
+            local ok, result = pcall(step)
+            if not ok then warn("Auto Lock: " .. tostring(result)) end
+            task.wait(ok and result or 2)
+        end
+    end)
+end)
+
+stopBaseLock = function()
+    enabled, loopToken = false, nil
+end
+end
 
 -- Pet ESP
 -- Sumber data: atribut OwnerUserId/OwnerName pada plot, atribut Pet/PetMutation
@@ -1115,6 +1287,7 @@ end
 end
 
 env.AutoRollBuyStop = function()
+    stopBaseLock()
     stopSpeed()
     stopSteal()
     stopAntiPukul()
