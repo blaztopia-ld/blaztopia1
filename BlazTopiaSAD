@@ -1391,7 +1391,7 @@ local function setupPetBuy()
 local Config = {
     Rarities = {
         common = false, uncommon = false, rare = false, epic = false, legendary = false,
-        mythical = false, godly = true, secret = true, divine = true,
+        mythical = false, godly = true, secret = true, divine = true, og = true,
     },
     BuyDistance = 6,     -- jarak datar; belum dikalibrasi
     LabelDistance = 6,   -- label rarity dianggap milik pet terdekat dalam jarak ini
@@ -1504,7 +1504,7 @@ toggleBtn.Activated:Connect(function()
     end
 end)
 
-for index, name in ipairs({ "Common", "Uncommon", "Rare", "Epic", "Legendary", "Mythical", "Godly", "Secret", "Divine" }) do
+for index, name in ipairs({ "Common", "Uncommon", "Rare", "Epic", "Legendary", "Mythical", "Godly", "Secret", "Divine", "OG" }) do
     local key = name:lower()
     local button = text("TextButton", petPage, ((index - 1) % 3) * 79,
         32 + math.floor((index - 1) / 3) * 30, 76, 27, Card, name)
@@ -1519,7 +1519,7 @@ for index, name in ipairs({ "Common", "Uncommon", "Rare", "Epic", "Legendary", "
     end)
 end
 
-local outbid = text("TextButton", petPage, 0, 124, 234, 26, Card, "Rebut pet orang   OFF")
+local outbid = text("TextButton", petPage, 0, 154, 234, 26, Card, "Rebut pet orang   OFF")
 outbid.Activated:Connect(function()
     Config.OutbidOthers = not Config.OutbidOthers
     outbid.Text = Config.OutbidOthers and "Rebut pet orang   ON" or "Rebut pet orang   OFF"
